@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; font-family: "Source Sans Pro", "Microsoft YaHei", sans-serif; font-size: 15px; color: #31333f; }
+  #drop { border: 2px dashed #b5b8c5; border-radius: 8px; padding: 24px; text-align: center; background: #f8f9fb; cursor: pointer; }
+  #drop.over { border-color: #ff4b4b; background: #fff1f1; }
+  button { margin: 12px 8px 0 0; padding: 8px 18px; border: 0; border-radius: 6px; background: #d93636; color: #fff; font-size: 15px; cursor: pointer; }
+  button:disabled { background: #c9cbd3; cursor: default; }
+  #msg { margin-top: 10px; white-space: pre-wrap; }
+  #msg.err { color: #b00020; }
+  #list { max-height: 420px; overflow-y: auto; }
+  .row { margin: 10px 8px 0 0; }
+  .top { display: flex; justify-content: space-between; gap: 12px; }
+  .name { overflow-wrap: anywhere; }
+  .state { white-space: nowrap; color: #5b5e6d; }
+  .bar { height: 6px; margin-top: 4px; border-radius: 3px; background: #e6e8ee; }
+  .fill { height: 100%; width: 0; border-radius: 3px; background: #2e7d32; }
+</style>
+</head>
+<body>
+<div id="drop" tabindex="0" role="button">拖拽文件到这里，或点击选择文件</div>
+<input id="pick" type="file" multiple hidden>
+<button id="start" disabled>🚀 开始上传</button>
+<div id="msg" aria-live="polite"></div>
+<div id="list"></div>
+<script>
+const $ = id => document.getElementById(id);
+const send = (type, data) => parent.postMessage({ isStreamlitMessage: true, type, ...data }, "*");
+const resize = () => send("streamlit:setFrameHeight", { height: document.documentElement.offsetHeight + 12 });
+const mb = n => (n / 1048576).toFixed(1) + " MB";
+let items = [], batch = null, busy = false, maxFiles = 500, maxSize = 500 * 1048576;
+
+function say(text, err) { $("msg").textContent = text; $("msg").className = err ? "err" : ""; resize(); }
+
+function choose(files) {
+  if (busy || !files.length) return;
+  items = []; batch = null; $("list").textContent = ""; $("start").disabled = true;
+  $("start").textContent = "🚀 开始上传";
+  if (files.length > maxFiles) return say(`⚠️ 选择了 ${files.length} 个文件，单次最多 ${maxFiles} 个，请分批上传。`, true);
+  const big = files.filter(f => f.size > maxSize);
+  if (big.length) return say(`⚠️ 以下文件超过 ${mb(maxSize)}，请压缩后重新选择：\n` + big.map(f => "· " + f.name).join("\n"), true);
+  for (const file of files) {
+    const row = document.createElement("div"); row.className = "row";
+    row.innerHTML = '<div class="top"><span class="name"></span><span class="state"></span></div><div class="bar"><div class="fill"></div></div>';
+    row.querySelector(".name").textContent = `${file.name}（${mb(file.size)}）`;
+    $("list").append(row);
+    items.push({ file, done: false, state: row.querySelector(".state"), fill: row.querySelector(".fill") });
+  }
+  $("start").disabled = false;
+  say(`已选中 ${items.length} 个文件，共 ${mb(items.reduce((s, i) => s + i.file.size, 0))}。`);
+}
+
+// 第一步：把文件名和大小交给后台，换取每个文件的上传链接
+function start() {
+  if (busy || !items.length) return;
+  busy = true; $("start").disabled = true;
+  batch = Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+  say("正在准备上传……请不要关闭或刷新页面。");
+  send("streamlit:setComponentValue", { dataType: "json", value: {
+    batch, files: items.map(i => ({ name: i.file.name, size: i.file.size, done: i.done })) } });
+}
+
+// 第二步：浏览器直接传到 R2，不经过服务器
+function put(item, url) {
+  return new Promise(resolve => {
+    const x = new XMLHttpRequest();
+    x.open("PUT", url);
+    x.upload.onprogress = e => {
+      const p = e.total ? Math.floor(e.loaded / e.total * 100) : 0;
+      item.fill.style.width = p + "%"; item.state.textContent = p + "%";
+    };
+    x.onload = () => {
+      item.done = x.status >= 200 && x.status < 300;
+      item.fill.style.width = item.done ? "100%" : "0";
+      item.state.textContent = item.done ? "✅ 完成" : `❌ 失败（${x.status}）`;
+      resolve();
+    };
+    x.onerror = () => { item.fill.style.width = "0"; item.state.textContent = "❌ 网络中断或存储桶未允许本站上传"; resolve(); };
+    x.send(item.file);
+  });
+}
+
+async function run(urls) {
+  const progress = () => say(`正在上传……已完成 ${items.filter(i => i.done).length} / ${items.length} 个。请不要关闭或刷新页面。`);
+  const queue = items.map((item, i) => [item, urls[i]]).filter(([item]) => !item.done);
+  await Promise.all([0, 1, 2].map(async () => {
+    for (let q; (q = queue.shift());) { await put(...q); progress(); }
+  }));
+  const failed = items.filter(i => !i.done).length;
+  busy = false; batch = null;
+  if (failed) { $("start").textContent = "🔁 重试失败的文件"; $("start").disabled = false;
+    say(`⚠️ 成功 ${items.length - failed} 个，失败 ${failed} 个。可以点击重试。`, true);
+  } else say(`🎉 上传完成，共 ${items.length} 个文件。`);
+}
+
+addEventListener("message", e => {
+  if (e.source !== parent || !e.data || e.data.type !== "streamlit:render") return;
+  const a = e.data.args;
+  maxFiles = a.max_files; maxSize = a.max_size;
+  const r = a.response;
+  if (r && batch && r.batch === batch) {
+    batch = null;
+    if (r.error) { busy = false; $("start").disabled = false; say("⚠️ " + r.error, true); }
+    else run(r.urls);
+  }
+  resize();
+});
+addEventListener("beforeunload", e => { if (busy) e.preventDefault(); });
+$("drop").onclick = () => $("pick").click();
+$("drop").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("pick").click(); } };
+$("pick").onchange = e => { choose([...e.target.files]); e.target.value = ""; };
+$("drop").ondragover = e => { e.preventDefault(); $("drop").classList.add("over"); };
+$("drop").ondragleave = () => $("drop").classList.remove("over");
+$("drop").ondrop = e => { e.preventDefault(); $("drop").classList.remove("over"); choose([...e.dataTransfer.files]); };
+$("start").onclick = start;
+send("streamlit:componentReady", { apiVersion: 1 });
+resize();
+</script>
+</body>
+</html>
