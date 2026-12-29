@@ -16,28 +16,73 @@ MAX_ZIP_FILE_SIZE = 50 * 1024 * 1024  # 超过 50MB 的文件不进 ZIP（打包
 MAX_ZIP_PACK_SIZE = 100 * 1024 * 1024 # 每个 ZIP 包的原始文件总量上限，超出则分成多个包
 PAGE_SIZE = 50                        # 文件列表每页显示数量
 
-# --- 校验文件清单，并为每个文件签发上传链接 ---
-def create_upload_urls(r2_client, bucket_name, request):
+PART_SIZE = 16 * 1024 * 1024          # 超过此大小的文件切成 16MB 的块并行上传
+URL_EXPIRES = 6 * 3600                # 上传链接有效期
+
+# --- 校验文件清单并签发上传链接：小文件一个链接，大文件每块一个链接 ---
+# plans 保存在当前会话里，续传时沿用同一个上传任务
+def sign_uploads(r2_client, bucket_name, request, plans):
     files = request["files"]
     if not files or len(files) > MAX_FILES:
-        return {"batch": request["batch"], "error": f"单次最多上传 {MAX_FILES} 个文件。"}
-    urls = []
+        return {"error": f"单次最多上传 {MAX_FILES} 个文件。"}
+    if any(not 0 <= int(f["size"]) <= MAX_SINGLE_SIZE for f in files):
+        return {"error": "有文件超过 500MB 限制。"}
+
+    urls = {}
     for idx, f in enumerate(files):
-        size = int(f["size"])
-        if size < 0 or size > MAX_SINGLE_SIZE:
-            return {"batch": request["batch"], "error": f"{f['name']} 超过 500MB 限制。"}
-        if f.get("done"):  # 重试时跳过已经传完的文件
-            urls.append(None)
+        size, token = int(f["size"]), str(f["token"])
+        plan = plans.get(token)
+        if not plan or plan["size"] != size:
+            name = re.sub(r"[/\\\x00-\x1f]", "_", str(f["name"]))
+            # 带序号，避免同批同名文件互相覆盖
+            plan = {"key": f"{PREFIX}{int(time.time())}-{idx + 1}_{name}", "size": size, "upload_id": None}
+            if size > PART_SIZE:
+                plan["upload_id"] = r2_client.create_multipart_upload(Bucket=bucket_name, Key=plan["key"])["UploadId"]
+            plans[token] = plan
+        # 大小写入签名，不能超传
+        params = {'Bucket': bucket_name, 'Key': plan["key"]}
+        if plan["upload_id"]:
+            urls[token] = [
+                r2_client.generate_presigned_url('upload_part', ExpiresIn=URL_EXPIRES, Params={
+                    **params, 'UploadId': plan["upload_id"], 'PartNumber': n + 1,
+                    'ContentLength': min(PART_SIZE, size - n * PART_SIZE)})
+                for n in range((size - 1) // PART_SIZE + 1)
+            ]
+        else:
+            urls[token] = [r2_client.generate_presigned_url(
+                'put_object', ExpiresIn=URL_EXPIRES, Params={**params, 'ContentLength': size})]
+    return {"urls": urls, "part_size": PART_SIZE}
+
+# --- 所有块传完后，通知 R2 合并成一个文件；可重复调用 ---
+def complete_uploads(r2_client, bucket_name, request, plans):
+    completed, failed = [], {}
+    for token in request["tokens"]:
+        plan = plans.get(token)
+        if not plan:
+            failed[token] = "会话已断开，请重新选择文件上传"
             continue
-        name = re.sub(r"[/\\\x00-\x1f]", "_", str(f["name"]))
-        # 带序号，避免同批同名文件互相覆盖
-        key = f"{PREFIX}{int(time.time())}-{idx + 1}_{name}"
-        urls.append(r2_client.generate_presigned_url(
-            'put_object',
-            Params={'Bucket': bucket_name, 'Key': key, 'ContentLength': size},  # 大小写入签名，不能超传
-            ExpiresIn=6 * 3600
-        ))
-    return {"batch": request["batch"], "urls": urls}
+        if not plan.get("completed"):
+            target = {'Bucket': bucket_name, 'Key': plan["key"]}
+            try:
+                parts = []
+                for page in r2_client.get_paginator("list_parts").paginate(UploadId=plan["upload_id"], **target):
+                    parts.extend({'PartNumber': p['PartNumber'], 'ETag': p['ETag']} for p in page.get('Parts', []))
+                if len(parts) != (plan["size"] - 1) // PART_SIZE + 1:
+                    raise RuntimeError("文件块不完整")
+                r2_client.complete_multipart_upload(
+                    UploadId=plan["upload_id"], MultipartUpload={'Parts': parts}, **target)
+            except Exception as e:
+                # 可能上一次其实已合并成功，以云端文件是否完整为准
+                try:
+                    merged = r2_client.head_object(**target)["ContentLength"] == plan["size"]
+                except Exception:
+                    merged = False
+                if not merged:
+                    failed[token] = f"合并失败: {e}"
+                    continue
+            plan["completed"] = True
+        completed.append(token)
+    return {"completed": completed, "failed": failed}
 
 # --- 列出全部云端文件（R2 每次最多返回 1000 个，需翻页），新文件在前 ---
 def list_files(r2_client, bucket_name):
@@ -102,12 +147,15 @@ def main():
         request = r2_uploader(
             max_files=MAX_FILES, max_size=MAX_SINGLE_SIZE, response=response, key="r2_uploader", default=None
         )
-        # 收到新的文件清单：签发上传链接，再交回组件开始上传
-        if request and (not response or response["batch"] != request["batch"]):
+        # 处理组件发来的请求（签发链接 / 合并文件块），再把结果交回组件
+        if request and (not response or response["id"] != request["id"]):
+            plans = st.session_state.setdefault("upload_plans", {})
+            handler = complete_uploads if request["action"] == "complete" else sign_uploads
             try:
-                st.session_state["upload_response"] = create_upload_urls(r2_client, bucket_name, request)
+                result = handler(r2_client, bucket_name, request, plans)
             except Exception as e:
-                st.session_state["upload_response"] = {"batch": request["batch"], "error": f"无法准备上传: {e}"}
+                result = {"error": f"无法准备上传: {e}"}
+            st.session_state["upload_response"] = {"id": request["id"], "action": request["action"], **result}
             st.rerun()
 
    # === 2. 后台下载与管理区 ===
