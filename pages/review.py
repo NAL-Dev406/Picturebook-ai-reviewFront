@@ -1,6 +1,9 @@
 import streamlit as st
 import boto3
 import os
+import base64
+import json
+import re
 from botocore.config import Config
 from supabase import create_client
 
@@ -61,6 +64,46 @@ def load_valid_data(_client):
         
     return valid_data, len(valid_data)
 
+# --- 自检：没有作品可显示时，指出卡在数据库还是 R2（只读，不显示任何密钥） ---
+def key_type(key):
+    key = key or ""
+    if key.startswith("sb_secret_"):
+        return "secret"
+    if key.startswith("sb_publishable_"):
+        return "publishable"
+    try:
+        payload = key.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))).get("role", "未知")
+    except Exception:
+        return "未知"
+
+def show_diagnosis(client, r2_client):
+    st.markdown("#### 🩺 自检结果")
+    ref = re.search(r"https?://([^./]+)", os.getenv("NEW_SUPABASE_URL") or "")
+    role = key_type(os.getenv("NEW_SUPABASE_KEY"))
+    st.write(f"- 数据库项目：`{ref.group(1) if ref else '未设置'}`，密钥类型：`{role}`")
+    try:
+        total = client.table("contest_artworks").select("id", count="exact").limit(1).execute().count or 0
+        marked = client.table("contest_artworks").select("id", count="exact").eq("has_image", True).limit(1).execute().count or 0
+        st.write(f"- `contest_artworks` 能读到 **{total}** 行，其中 has_image 为真的 **{marked}** 行")
+        if total == 0 and role in ("anon", "publishable"):
+            st.error("当前用的是公开密钥，受 RLS 限制时读不到数据。请把 NEW_SUPABASE_KEY 换成 service_role 或 secret 密钥。")
+        elif total == 0:
+            st.error("这个项目的 contest_artworks 表读不到任何数据。请核对 NEW_SUPABASE_URL 是否指向存放第二届作品的项目。")
+        elif marked == 0:
+            st.error("表里有作品，但 has_image 都没有标记为真。")
+        else:
+            st.error("作品已标记 has_image，但 assets_data 里没有可用的 r2_raw_key。")
+    except Exception as e:
+        st.error(f"读取数据库失败: {e}")
+    try:
+        result = r2_client.list_objects_v2(Bucket=os.getenv("R2_BUCKET_NAME"), Delimiter="/", MaxKeys=50)
+        names = [p["Prefix"] for p in result.get("CommonPrefixes", [])]
+        st.write(f"- R2 存储桶 `{os.getenv('R2_BUCKET_NAME')}` 可以读取，顶层目录：{'、'.join(f'`{n}`' for n in names) or '无'}"
+                 f"；根目录文件 {len(result.get('Contents', []))} 个（最多统计 50 项）")
+    except Exception as e:
+        st.error(f"读取 R2 失败: {e}")
+
 # --- 4. 页面主逻辑 ---
 def main():
     st.set_page_config(page_title="NAL 评审工作台", layout="wide")
@@ -89,6 +132,7 @@ def main():
     
     if not valid_data:
         st.warning("当前数据库中暂无符合要求的真实图片作品，请确保上传脚本已成功写入并打上 has_image 标记。")
+        show_diagnosis(supabase_client, r2_client)
         st.stop()
     
     # --- UI 交互：级联选择 ---
