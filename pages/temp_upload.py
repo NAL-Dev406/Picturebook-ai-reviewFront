@@ -3,7 +3,9 @@ import boto3
 import os
 import time
 import io
+import re
 import zipfile
+from urllib.parse import quote
 from botocore.config import Config
 
 # --- 初始化 R2 连接 (只用 R2) ---
@@ -17,9 +19,26 @@ def init_r2():
         config=Config(signature_version="s3v4")
     )
 
+# --- 预签名下载链接：任何类型都直接下载（不在浏览器里打开），并还原原文件名 ---
+def get_download_url(r2_client, bucket_name, file_key):
+    original_name = re.sub(r"^\d{10}(-\d+)?_", "", file_key.replace("temp_text_works/", "", 1))
+    return r2_client.generate_presigned_url(
+        'get_object',
+        Params={
+            'Bucket': bucket_name,
+            'Key': file_key,
+            'ResponseContentDisposition': f"attachment; filename*=UTF-8''{quote(original_name, safe='')}",
+        },
+        ExpiresIn=3600
+    )
+
+# --- 转义文件名中的 Markdown 特殊字符，避免列表里的链接失效 ---
+def escape_markdown(text):
+    return re.sub(r"([\\`*_{}\[\]()<>#$~|:])", r"\\\1", text)
+
 def main():
-    st.set_page_config(page_title="临时文档收发站", layout="wide")
-    st.title("📥 临时文字作品收发站")
+    st.set_page_config(page_title="临时文件收发站", layout="wide")
+    st.title("📥 临时文件收发站")
     
     r2_client = init_r2()
     bucket_name = os.getenv('R2_BUCKET_NAME')
@@ -29,11 +48,11 @@ def main():
   # === 1. 选手上传区 ===
     with tab_upload:
         # 文案也去掉了 100MB 的提示，用户体验更清爽
-        st.info("单次最多允许上传 50 个文件，单个文件大小请勿超过 10MB。")
+        st.info("支持各种类型的文件。单次最多允许上传 50 个文件，单个文件大小请勿超过 10MB。")
         
         uploaded_files = st.file_uploader(
             "拖拽或点击选择文件", 
-            type=["pdf", "docx", "doc"], 
+            type=None,  # 不限制文件类型
             accept_multiple_files=True
         )
         
@@ -73,7 +92,7 @@ def main():
                 for idx, file in enumerate(uploaded_files):
                     status_text.text(f"正在处理 ({idx+1}/{len(uploaded_files)}): {file.name}")
                     
-                    safe_filename = f"temp_text_works/{int(time.time())}_{file.name}"
+                    safe_filename = f"temp_text_works/{int(time.time())}-{idx + 1}_{file.name}"  # 带序号，避免同批同名文件互相覆盖
                     try:
                         r2_client.upload_fileobj(file, bucket_name, safe_filename)
                         success_count += 1
@@ -125,9 +144,9 @@ def main():
                                 # 渲染出真正的下载按钮
                                 st.success("✅ 打包完成！请点击下方按钮保存到本地。")
                                 st.download_button(
-                                    label=f"⬇️ 下载 NAL_文字作品打包_{int(time.time())}.zip",
+                                    label=f"⬇️ 下载 NAL_文件打包_{int(time.time())}.zip",
                                     data=zip_buffer,
-                                    file_name=f"NAL_纯文本作品打包_{int(time.time())}.zip",
+                                    file_name=f"NAL_文件打包_{int(time.time())}.zip",
                                     mime="application/zip",
                                     use_container_width=True
                                 )
@@ -137,7 +156,7 @@ def main():
             with col_action3:
                 # 危险操作区：一键清空所有文件
                 with st.expander("🚨 危险操作区：清空所有文件"):
-                    st.warning("此操作将永久删除 R2 存储桶中该目录下的所有纯文本文件，且不可恢复！建议下载 ZIP 后再操作。")
+                    st.warning("此操作将永久删除 R2 存储桶中该目录下的所有文件，且不可恢复！建议下载 ZIP 后再操作。")
                     confirm_delete_all = st.checkbox("我已确认文件已安全备份，同意清空")
                     
                     if confirm_delete_all and st.button("🗑️ 确认全部清空", type="primary"):
@@ -158,14 +177,14 @@ def main():
                             except Exception as e:
                                 st.error(f"清空失败: {e}")
 
-            st.markdown("### 📂 当前云端待处理作品")
+            st.markdown("### 📂 当前云端文件")
             try:
                 response = r2_client.list_objects_v2(Bucket=bucket_name, Prefix="temp_text_works/")
                 files = response.get('Contents', [])
                 valid_files = [f for f in files if f['Key'] != "temp_text_works/"]
                 
                 if not valid_files:
-                    st.info("🎉 当前云端暂无待处理的作品文件。")
+                    st.info("🎉 当前云端暂无文件。")
                 else:
                     st.write(f"共找到 **{len(valid_files)}** 个文件：")
                     
@@ -173,12 +192,12 @@ def main():
                         file_key = file['Key']
                         display_name = file_key.replace("temp_text_works/", "")
                         file_size_mb = file['Size'] / (1024 * 1024)
-                        download_url = r2_client.generate_presigned_url('get_object', Params={'Bucket': bucket_name, 'Key': file_key}, ExpiresIn=3600)
+                        download_url = get_download_url(r2_client, bucket_name, file_key)
                         
                         with st.container():
                             col_file, col_btn = st.columns([5, 1])
                             with col_file:
-                                st.markdown(f"📄 [{display_name}]({download_url})  `({file_size_mb:.2f} MB)`")
+                                st.markdown(f"📄 [{escape_markdown(display_name)}]({download_url})  `({file_size_mb:.2f} MB)`")
                             with col_btn:
                                 if st.button("🗑️ 删除", key=f"del_{file_key}", use_container_width=True):
                                     try:
