@@ -30,13 +30,17 @@ const $ = id => document.getElementById(id);
 const send = (type, data) => parent.postMessage({ isStreamlitMessage: true, type, ...data }, "*");
 const resize = () => send("streamlit:setFrameHeight", { height: document.documentElement.offsetHeight + 12 });
 const mb = n => (n / 1048576).toFixed(1) + " MB";
-let items = [], batch = null, busy = false, maxFiles = 500, maxSize = 500 * 1048576;
+const newId = () => Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const WORKERS = 5;      // 同时上传的块（或小文件）数量
+let items = [], pending = null, busy = false, maxFiles = 500, maxSize = 500 * 1048576;
+let waiting = new Map(), startedAt = 0, startedBytes = 0;
 
 function say(text, err) { $("msg").textContent = text; $("msg").className = err ? "err" : ""; resize(); }
 
 function choose(files) {
   if (busy || !files.length) return;
-  items = []; batch = null; $("list").textContent = ""; $("start").disabled = true;
+  items = []; pending = null; $("list").textContent = ""; $("start").disabled = true;
   $("start").textContent = "🚀 开始上传";
   if (files.length > maxFiles) return say(`⚠️ 选择了 ${files.length} 个文件，单次最多 ${maxFiles} 个，请分批上传。`, true);
   const big = files.filter(f => f.size > maxSize);
@@ -46,53 +50,104 @@ function choose(files) {
     row.innerHTML = '<div class="top"><span class="name"></span><span class="state"></span></div><div class="bar"><div class="fill"></div></div>';
     row.querySelector(".name").textContent = `${file.name}（${mb(file.size)}）`;
     $("list").append(row);
-    items.push({ file, done: false, state: row.querySelector(".state"), fill: row.querySelector(".fill") });
+    items.push({ file, token: newId(), done: false, parts: null, loaded: [], error: "", state: row.querySelector(".state"), fill: row.querySelector(".fill") });
   }
   $("start").disabled = false;
   say(`已选中 ${items.length} 个文件，共 ${mb(items.reduce((s, i) => s + i.file.size, 0))}。`);
 }
 
-// 第一步：把文件名和大小交给后台，换取每个文件的上传链接
+// 第一步：把文件名和大小交给后台，换取上传链接（大文件每块一个链接）
+function request(action, data) {
+  pending = newId();
+  send("streamlit:setComponentValue", { dataType: "json", value: { id: pending, action, ...data } });
+}
 function start() {
   if (busy || !items.length) return;
   busy = true; $("start").disabled = true;
-  batch = Date.now() + "-" + Math.random().toString(36).slice(2, 8);
   say("正在准备上传……请不要关闭或刷新页面。");
-  send("streamlit:setComponentValue", { dataType: "json", value: {
-    batch, files: items.map(i => ({ name: i.file.name, size: i.file.size, done: i.done })) } });
+  request("sign", { files: items.filter(i => !i.done).map(i => ({ token: i.token, name: i.file.name, size: i.file.size })) });
+}
+
+const sum = a => a.reduce((x, y) => x + y, 0);
+const loadedOf = i => i.done ? i.file.size : sum(i.loaded);
+
+function draw(item) {
+  const p = item.file.size ? Math.floor(loadedOf(item) / item.file.size * 100) : 0;
+  item.fill.style.width = (item.done ? 100 : p) + "%";
+  item.state.textContent = item.done ? "✅ 完成" : item.error ? "❌ " + item.error : p >= 100 ? "正在合并……" : p + "%";
+}
+function summary() {
+  const total = sum(items.map(i => i.file.size)), loaded = sum(items.map(loadedOf));
+  const speed = (loaded - startedBytes) / Math.max(1, (Date.now() - startedAt) / 1000);
+  const left = speed > 0 ? (total - loaded) / speed : 0;
+  const eta = left > 90 ? `约 ${Math.ceil(left / 60)} 分钟` : `约 ${Math.ceil(left)} 秒`;
+  say(`正在上传……已完成 ${items.filter(i => i.done).length} / ${items.length} 个，${mb(loaded)} / ${mb(total)}，` +
+      `平均 ${(speed / 1048576).toFixed(1)} MB/秒${loaded < total && speed > 0 ? "，剩余" + eta : ""}。请不要关闭或刷新页面。`);
 }
 
 // 第二步：浏览器直接传到 R2，不经过服务器
-function put(item, url) {
+function put(item, n, url, blob) {
   return new Promise(resolve => {
     const x = new XMLHttpRequest();
     x.open("PUT", url);
-    x.upload.onprogress = e => {
-      const p = e.total ? Math.floor(e.loaded / e.total * 100) : 0;
-      item.fill.style.width = p + "%"; item.state.textContent = p + "%";
-    };
-    x.onload = () => {
-      item.done = x.status >= 200 && x.status < 300;
-      item.fill.style.width = item.done ? "100%" : "0";
-      item.state.textContent = item.done ? "✅ 完成" : `❌ 失败（${x.status}）`;
-      resolve();
-    };
-    x.onerror = () => { item.fill.style.width = "0"; item.state.textContent = "❌ 网络中断或存储桶未允许本站上传"; resolve(); };
-    x.send(item.file);
+    x.upload.onprogress = e => { item.loaded[n] = Math.min(e.loaded, blob.size); draw(item); };
+    x.onload = () => resolve(x.status >= 200 && x.status < 300 ? "" : `失败（${x.status}）`);
+    x.onerror = () => resolve("网络中断或存储桶未允许本站上传");
+    x.send(blob);
   });
 }
 
-async function run(urls) {
-  const progress = () => say(`正在上传……已完成 ${items.filter(i => i.done).length} / ${items.length} 个。请不要关闭或刷新页面。`);
-  const queue = items.map((item, i) => [item, urls[i]]).filter(([item]) => !item.done);
-  await Promise.all([0, 1, 2].map(async () => {
-    for (let q; (q = queue.shift());) { await put(...q); progress(); }
+async function run(r) {
+  startedAt = Date.now(); startedBytes = sum(items.map(loadedOf));
+  const queue = [];
+  for (const item of items.filter(i => !i.done)) {
+    const urls = r.urls[item.token];
+    item.error = "";
+    item.multi = item.file.size > r.part_size;
+    item.parts = item.parts || urls.map(() => false);   // 续传时保留已传完的块
+    urls.forEach((url, n) => { if (!item.parts[n]) queue.push([item, n, url]); });
+    if (item.parts.every(Boolean)) queue.push([item, -1]);
+  }
+  const timer = setInterval(summary, 1000); summary();
+  await Promise.all(Array.from({ length: WORKERS }, async () => {
+    for (let q; (q = queue.shift());) {
+      const [item, n, url] = q;
+      if (item.error) continue;
+      if (n >= 0) {
+        const blob = item.multi ? item.file.slice(n * r.part_size, (n + 1) * r.part_size) : item.file;
+        let err = "";
+        for (let t = 0; t < 4; t++) {                    // 每块失败后自动重试 3 次
+          if (t) await sleep(1000 * 2 ** t);
+          if (!(err = await put(item, n, url, blob))) break;
+          item.loaded[n] = 0;
+        }
+        if (err) { item.error = err; draw(item); continue; }
+        item.parts[n] = true; item.loaded[n] = blob.size;
+      }
+      if (item.parts.every(Boolean)) {
+        if (item.multi) await merge(item); else item.done = true;
+      }
+      draw(item);
+    }
   }));
+  clearInterval(timer);
   const failed = items.filter(i => !i.done).length;
-  busy = false; batch = null;
-  if (failed) { $("start").textContent = "🔁 重试失败的文件"; $("start").disabled = false;
-    say(`⚠️ 成功 ${items.length - failed} 个，失败 ${failed} 个。可以点击重试。`, true);
-  } else say(`🎉 上传完成，共 ${items.length} 个文件。`);
+  busy = false;
+  if (failed) { $("start").textContent = "🔁 继续上传未完成的文件"; $("start").disabled = false;
+    say(`⚠️ 成功 ${items.length - failed} 个，未完成 ${failed} 个。点击按钮可以继续，已传完的部分不用重传。`, true);
+  } else say(`🎉 上传完成，共 ${items.length} 个文件，用时 ${Math.round((Date.now() - startedAt) / 1000)} 秒。`);
+}
+
+// 第三步：大文件的块全部传完后，请后台合并（每次发送全部待合并文件，避免请求互相覆盖）
+function merge(item) {
+  return new Promise(resolve => {
+    draw(item);
+    const timer = setTimeout(() => finish("合并超时"), 120000);
+    const finish = err => { clearTimeout(timer); waiting.delete(item.token);
+      if (err) item.error = err; else item.done = true; resolve(); };
+    waiting.set(item.token, finish);
+    request("complete", { tokens: [...waiting.keys()] });
+  });
 }
 
 addEventListener("message", e => {
@@ -100,10 +155,14 @@ addEventListener("message", e => {
   const a = e.data.args;
   maxFiles = a.max_files; maxSize = a.max_size;
   const r = a.response;
-  if (r && batch && r.batch === batch) {
-    batch = null;
+  if (r && r.action === "complete") {
+    for (const t of r.completed || []) waiting.get(t)?.("");
+    for (const [t, msg] of Object.entries(r.failed || {})) waiting.get(t)?.(msg);
+    if (r.error && r.id === pending) for (const f of [...waiting.values()]) f(r.error);
+  } else if (r && r.id === pending) {
+    pending = null;
     if (r.error) { busy = false; $("start").disabled = false; say("⚠️ " + r.error, true); }
-    else run(r.urls);
+    else run(r);
   }
   resize();
 });
